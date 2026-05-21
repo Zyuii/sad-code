@@ -1,8 +1,10 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 import Sidebar from "./components/layout/Sidebar";
 import ChatInput from "./components/chat/ChatInput";
 import MessageList from "./components/chat/MessageList";
+import StatusBar from "./components/layout/StatusBar";
 import { renderMarkdown } from "./lib/markdown";
+import { streamChat, checkHealth, type ChatMessage } from "./api/chat";
 
 export interface Message {
   id: string;
@@ -11,10 +13,22 @@ export interface Message {
   timestamp: number;
 }
 
+interface ServerStatus {
+  connected: boolean;
+  provider: string;
+  model: string;
+}
+
 function App() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [serverStatus, setServerStatus] = useState<ServerStatus>({
+    connected: false,
+    provider: "deepseek",
+    model: "deepseek-chat",
+  });
+  const abortRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   const scrollToBottom = () => {
@@ -25,80 +39,103 @@ function App() {
     scrollToBottom();
   }, [messages]);
 
-  const handleSend = async (input: string) => {
-    if (!input.trim() || isStreaming) return;
-
-    const userMsg: Message = {
-      id: Date.now().toString(),
-      role: "user",
-      content: input,
-      timestamp: Date.now(),
-    };
-    setMessages((prev) => [...prev, userMsg]);
-
-    const assistantId = (Date.now() + 1).toString();
-    const assistantMsg: Message = {
-      id: assistantId,
-      role: "assistant",
-      content: "",
-      timestamp: Date.now(),
-    };
-    setMessages((prev) => [...prev, assistantMsg]);
-
-    setIsStreaming(true);
-
-    try {
-      const response = await fetch("http://localhost:3100/api/v1/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: input }),
-      });
-
-      if (!response.ok || !response.body) {
-        throw new Error("API request failed");
-      }
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let fullContent = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        const chunk = decoder.decode(value, { stream: true });
-        const lines = chunk.split("\n").filter((line) => line.startsWith("data: "));
-
-        for (const line of lines) {
-          const data = line.slice(6);
-          if (data === "[DONE]") continue;
-          try {
-            const parsed = JSON.parse(data);
-            if (parsed.content) {
-              fullContent += parsed.content;
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === assistantId ? { ...m, content: fullContent } : m
-                )
-              );
-            }
-          } catch {
-            // partial chunk, ignore
-          }
+  // Health check on startup
+  useEffect(() => {
+    let cancelled = false;
+    async function ping() {
+      try {
+        const health = await checkHealth();
+        if (!cancelled) {
+          setServerStatus({
+            connected: true,
+            provider: health.provider,
+            model: health.model,
+          });
+        }
+      } catch {
+        if (!cancelled) {
+          setServerStatus((s) => ({ ...s, connected: false }));
         }
       }
-    } catch {
-      const errorHtml = renderMarkdown(
-        "*SAD Code 后端服务未启动。请确保 sad-code-server 正在运行。*"
-      );
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === assistantId ? { ...m, content: errorHtml } : m
-        )
-      );
-    } finally {
-      setIsStreaming(false);
     }
+    ping();
+    const interval = setInterval(ping, 30000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, []);
+
+  const handleSend = useCallback(
+    async (input: string) => {
+      if (!input.trim() || isStreaming) return;
+
+      const userMsg: Message = {
+        id: Date.now().toString(),
+        role: "user",
+        content: input,
+        timestamp: Date.now(),
+      };
+
+      const assistantId = (Date.now() + 1).toString();
+      const assistantMsg: Message = {
+        id: assistantId,
+        role: "assistant",
+        content: "",
+        timestamp: Date.now(),
+      };
+
+      setMessages((prev) => [...prev, userMsg, assistantMsg]);
+      setIsStreaming(true);
+
+      const history: ChatMessage[] = [
+        ...messages.map((m) => ({
+          role: m.role as "user" | "assistant",
+          content: m.content,
+        })),
+        { role: "user" as const, content: input },
+      ];
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      let fullContent = "";
+
+      await streamChat(
+        history,
+        (chunk) => {
+          fullContent += chunk;
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantId ? { ...m, content: fullContent } : m
+            )
+          );
+        },
+        () => {
+          setIsStreaming(false);
+          abortRef.current = null;
+        },
+        (error) => {
+          const errorHtml = renderMarkdown(
+            `**Error:** ${error}\n\n> 请确认：\n> 1. 服务器已启动 (\\\`cd server && npm start\\\`)\n> 2. \\\`DEEPSEEK_API_KEY\\\` 已在 \\\`.env\\\` 中正确配置`
+          );
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantId ? { ...m, content: errorHtml } : m
+            )
+          );
+          setIsStreaming(false);
+          abortRef.current = null;
+          setServerStatus((s) => ({ ...s, connected: false }));
+        },
+        controller.signal
+      );
+    },
+    [messages, isStreaming]
+  );
+
+  const handleStopStreaming = () => {
+    abortRef.current?.abort();
   };
 
   return (
@@ -108,16 +145,30 @@ function App() {
         onToggle={() => setSidebarOpen(!sidebarOpen)}
         sessions={[]}
         activeSessionId={null}
-        onNewSession={() => {}}
+        onNewSession={() => {
+          setMessages([]);
+          // Clear server session
+          fetch("http://localhost:3100/api/v1/session/default", {
+            method: "DELETE",
+          }).catch(() => {});
+        }}
         onSelectSession={() => {}}
       />
-      <main className="main-content">
-        <div className="chat-container">
-          <MessageList messages={messages} />
-          <div ref={messagesEndRef} />
-        </div>
-        <ChatInput onSend={handleSend} disabled={isStreaming} />
-      </main>
+      <div className="main-area">
+        <main className="main-content">
+          <div className="chat-container">
+            <MessageList messages={messages} />
+            <div ref={messagesEndRef} />
+          </div>
+          <ChatInput
+            onSend={handleSend}
+            disabled={isStreaming}
+            onStop={handleStopStreaming}
+            isStreaming={isStreaming}
+          />
+        </main>
+        <StatusBar status={serverStatus} isStreaming={isStreaming} />
+      </div>
     </div>
   );
 }

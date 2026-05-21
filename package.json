@@ -8,7 +8,9 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "server": "cd server && node index.mjs",
+    "server:dev": "cd server && node --watch index.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",

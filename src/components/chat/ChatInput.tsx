@@ -3,9 +3,11 @@ import { useState, useRef, useCallback, KeyboardEvent } from "react";
 interface ChatInputProps {
   onSend: (message: string) => void;
   disabled: boolean;
+  onStop?: () => void;
+  isStreaming?: boolean;
 }
 
-function ChatInput({ onSend, disabled }: ChatInputProps) {
+function ChatInput({ onSend, disabled, onStop, isStreaming }: ChatInputProps) {
   const [input, setInput] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -21,7 +23,7 @@ function ChatInput({ onSend, disabled }: ChatInputProps) {
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      handleSend();
+      if (!isStreaming) handleSend();
     }
   };
 
@@ -41,18 +43,28 @@ function ChatInput({ onSend, disabled }: ChatInputProps) {
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
           onInput={handleInput}
-          placeholder="输入消息... (Enter 发送, Shift+Enter 换行)"
+          placeholder={
+            isStreaming
+              ? "AI 正在回复..."
+              : "输入消息... (Enter 发送, Shift+Enter 换行)"
+          }
           disabled={disabled}
           rows={1}
         />
-        <button
-          className="chat-send-btn"
-          onClick={handleSend}
-          disabled={disabled || !input.trim()}
-          title="发送"
-        >
-          &#8593;
-        </button>
+        {isStreaming ? (
+          <button className="chat-stop-btn" onClick={onStop} title="停止生成">
+            &#x25A0;
+          </button>
+        ) : (
+          <button
+            className="chat-send-btn"
+            onClick={handleSend}
+            disabled={disabled || !input.trim()}
+            title="发送"
+          >
+            &#8593;
+          </button>
+        )}
       </div>
     </div>
   );
